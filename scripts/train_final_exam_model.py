@@ -19,9 +19,12 @@ from haui_student_prediction.data.training_dataset import (
     load_historical_training_dataset,
 )
 from haui_student_prediction.features.feature_contract import FeatureContract
-from haui_student_prediction.ml.model_registry import ACTIVE_MODEL_VERSION, ModelRegistry
 from haui_student_prediction.ml.data_splitting import split_train_test
-from haui_student_prediction.ml.xgboost_regressor import train_xgboost_and_evaluate
+from haui_student_prediction.ml.model_registry import ACTIVE_MODEL_VERSION, ModelRegistry
+from haui_student_prediction.ml.xgboost_regressor import (
+    train_enhanced_and_evaluate,
+    train_xgboost_with_holdout,
+)
 
 
 def main() -> None:
@@ -36,6 +39,12 @@ def main() -> None:
         "--version",
         default=ACTIVE_MODEL_VERSION,
         help="Model version to register.",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["enhanced", "standard"],
+        default="enhanced",
+        help="Training mode: enhanced (10-fold Stratified CV + Feature Engineering + Ensemble) or standard (5-fold XGBoost).",
     )
     parser.add_argument(
         "--test-size",
@@ -92,32 +101,34 @@ def main() -> None:
         categorical_features=categorical_features,
         target_column=TARGET_COLUMN,
     )
-    train_data, test_data = split_train_test(dataframe, args.test_size, args.random_state)
+    train_data, test_data = split_train_test(
+        dataframe,
+        args.test_size,
+        args.random_state,
+        target_column=TARGET_COLUMN,
+        stratify_bins=5 if args.mode == "enhanced" else 0,
+    )
     if len(train_data) < 3 or len(test_data) < 2:
         raise SystemExit("Tập train/test không đủ số bản ghi.")
 
-    model, metrics = train_xgboost_and_evaluate(train_data, test_data, contract)
+    if args.mode == "enhanced":
+        model, metrics, eval_res, _ = train_enhanced_and_evaluate(train_data, test_data, contract)
+    else:
+        model, metrics, eval_res, _ = train_xgboost_with_holdout(train_data, test_data, contract)
+
+    print(f"Mode: {args.mode} | CV: {metrics.cv_strategy} | Winner: {metrics.selected_candidate}")
     print(f"Train: {len(train_data)} rows; Test: {len(test_data)} rows")
 
-    from haui_student_prediction.features.feature_builder import FeatureBuilder
-    from haui_student_prediction.ml.accuracy_evaluator import compute_all_accuracy_metrics
-
-    builder = FeatureBuilder(contract)
-    X_test = builder.extract_features(test_data, is_training=False)
-    y_test_pred = model.predict(X_test)
-    y_test_true = test_data[TARGET_COLUMN].values
-    sample_ids = test_data["student_id"].astype(str).tolist() if "student_id" in test_data.columns else None
-    eval_res = compute_all_accuracy_metrics(y_test_true, y_test_pred, sample_ids=sample_ids)
-
-    print("\n" + "=" * 88)
-    print(" BẢNG TOÀN BỘ CÁC THUỘC TÍNH ĐỘ CHÍNH XÁC CỦA MÔ HÌNH (TẬP TEST ĐỘC LẬP)")
-    print("=" * 88)
-    for _, row in eval_res.all_metrics_table.iterrows():
-        unit_str = f"({row['Đơn vị']})" if row['Đơn vị'] else ""
-        print(f"  {row['Nhóm chỉ số']:<18} | {row['Thuộc tính độ chính xác']:<38} | {row['Giá trị']:>14} {unit_str}")
-    print("-" * 88)
-    print(f"  Trạng thái co cụm: {eval_res.clustering_warning}")
-    print("=" * 88 + "\n")
+    if eval_res is not None:
+        print("\n" + "=" * 88)
+        print(" BẢNG 16 THUỘC TÍNH ĐỘ CHÍNH XÁC CỦA MÔ HÌNH (TẬP TEST ĐỘC LẬP TRƯỚC REFIT)")
+        print("=" * 88)
+        for _, row in eval_res.all_metrics_table.iterrows():
+            unit_str = f"({row['Đơn vị']})" if row["Đơn vị"] else ""
+            print(f"  {row['Nhóm chỉ số']:<18} | {row['Thuộc tính độ chính xác']:<38} | {row['Giá trị']:>14} {unit_str}")
+        print("-" * 88)
+        print(f"  Trạng thái phân tán: {eval_res.clustering_warning}")
+        print("=" * 88 + "\n")
 
     dataset_hash = hashlib.sha256(
         pd.util.hash_pandas_object(dataframe, index=True).values.tobytes()

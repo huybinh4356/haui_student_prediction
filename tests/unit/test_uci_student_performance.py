@@ -281,6 +281,8 @@ def test_train_and_register_uci_transfer_model(tmp_path, monkeypatch):
     )
 
     assert model is not None
+    assert eval_result.actual_max > 5.0
+    assert eval_result.mae == pytest.approx(metrics.mae, abs=1e-6)
     assert eval_result.r2 > 0.85
     assert eval_result.mae < 1.0
     assert eval_result.spread_ratio > 0.80

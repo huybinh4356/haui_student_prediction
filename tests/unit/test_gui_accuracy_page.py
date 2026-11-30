@@ -64,6 +64,15 @@ def test_main_window_accuracy_evaluation_page(qapp, monkeypatch):
     assert hasattr(window, "table_all_accuracy")
     assert hasattr(window, "table_band_accuracy")
     assert hasattr(window, "card_eval_mae")
+    assert hasattr(window, "cb_train_mode")
+    assert hasattr(window, "cb_eval_chart_type")
+    assert hasattr(window, "benchmark_tabs")
+    assert hasattr(window, "btn_haui_benchmark")
+    assert hasattr(window, "cb_bench_chart_type")
+    assert hasattr(window, "uci_chart_layout")
+    assert window.cb_eval_chart_type.count() == 4
+    assert window.cb_bench_chart_type.count() == 4
+    assert window.benchmark_tabs.count() == 2
 
     # Verify initial accuracy page UI controls and auto-loading / manual evaluation display
     if not window._is_model_ready():
@@ -80,6 +89,11 @@ def test_main_window_accuracy_evaluation_page(qapp, monkeypatch):
     assert window.table_band_accuracy.rowCount() == 4
     assert window.card_eval_mae.value_label.text() != "—"
     assert window.card_eval_r2.value_label.text() != "—"
+
+    # Switching across all 4 shared Vietnamese evaluation charts renders without error
+    for idx in range(window.cb_eval_chart_type.count()):
+        window.cb_eval_chart_type.setCurrentIndex(idx)
+        assert window._current_eval_figure is not None
 
 
 def test_training_succeeded_automatically_updates_accuracy_metrics(qapp, monkeypatch):

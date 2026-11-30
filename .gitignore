@@ -60,3 +60,9 @@ build/
 models/artifacts/*.joblib
 models/artifacts/*.pkl
 models/artifacts/*.pickle
+
+# Local AI prompt/audit notes and Word report drafts (keep local only)
+.skill-rule-agent/
+docs/ML_AUDIT_REPORT.md
+docs/ML_IMPROVEMENT_REPORT.md
+docs/*.docx

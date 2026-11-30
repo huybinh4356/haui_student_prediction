@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
-from sklearn.model_selection import KFold, cross_validate, train_test_split
+from sklearn.model_selection import KFold, StratifiedKFold, cross_validate, train_test_split
 from sklearn.pipeline import Pipeline
 from xgboost import XGBRegressor
 
@@ -15,6 +15,7 @@ from haui_student_prediction.data.uci_student_performance import (
     NUMERICAL_FEATURES,
     TARGET_COLUMN,
 )
+from haui_student_prediction.ml.data_splitting import make_regression_stratify_bins
 from haui_student_prediction.ml.preprocessing import build_preprocessing_pipeline
 
 
@@ -123,11 +124,13 @@ def compare_uci_models(
         raise ValueError("cv_folds không được lớn hơn số bản ghi trong tập Training.")
 
     estimators = _build_estimators(random_state)
-    cv_splitter = KFold(
-        n_splits=cv_folds,
-        shuffle=True,
-        random_state=random_state,
-    )
+    bins = make_regression_stratify_bins(y_train.to_numpy(dtype=float), n_bins=5, min_per_bin=cv_folds)
+    if bins is not None:
+        skf = StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=random_state)
+        cv_splitter = list(skf.split(X_train, bins))
+    else:
+        cv_splitter = KFold(n_splits=cv_folds, shuffle=True, random_state=random_state)
+
     scoring = {
         "mae": "neg_mean_absolute_error",
         "rmse": "neg_root_mean_squared_error",
@@ -208,19 +211,18 @@ def train_and_register_uci_transfer_model(
     random_state: int = 42,
 ) -> tuple[Pipeline, object, object]:
     """
-    Huấn luyện mô hình chuyển giao quan hệ hành vi và học thuật từ dữ liệu chuẩn quốc tế UCI
-    và đăng ký vào ModelRegistry để làm mô hình dự đoán chính thức cho HaUI.
+    Huấn luyện mô hình chuyển giao quan hệ hành vi và học thuật từ dữ liệu UCI (đã chuẩn hóa
+    đúng một lần sang thang 0–10 bởi load_uci_student_performance) và đánh giá trên tập Test
+    độc lập trước khi refit lưu vào ModelRegistry.
     """
     import hashlib
     from pathlib import Path
     from haui_student_prediction.app_config import load_config
     from haui_student_prediction.data.uci_student_performance import load_uci_student_performance
     from haui_student_prediction.features.feature_contract import FeatureContract
-    from haui_student_prediction.features.feature_builder import FeatureBuilder
     from haui_student_prediction.ml.model_registry import ModelRegistry
     from haui_student_prediction.ml.data_splitting import split_train_test
-    from haui_student_prediction.ml.xgboost_regressor import train_xgboost_and_evaluate
-    from haui_student_prediction.ml.accuracy_evaluator import compute_all_accuracy_metrics
+    from haui_student_prediction.ml.xgboost_regressor import train_enhanced_and_evaluate
 
     project_root = Path(__file__).resolve().parents[3]
     raw_dir = project_root / "data" / "raw" / "uci_student_performance"
@@ -234,27 +236,25 @@ def train_and_register_uci_transfer_model(
     mapped_df["course_id"] = "ITP101"
     mapped_df["semester"] = "2026-1"
 
-    # G1 / 2.0 -> tx1_score (0-10)
-    mapped_df["tx1_score"] = np.round(uci_df["period1_grade"].astype(float) / 2.0, 1)
-    # G2 / 2.0 -> midterm_score (0-10)
-    mapped_df["midterm_score"] = np.round(uci_df["period2_grade"].astype(float) / 2.0, 1)
+    # load_uci_student_performance ALREADY converted G1/G2/G3 from 0-20 to 0-10; do NOT divide by 2 again!
+    mapped_df["tx1_score"] = np.round(np.clip(uci_df["period1_grade"].astype(float), 0.0, 10.0), 1)
+    mapped_df["midterm_score"] = np.round(np.clip(uci_df["period2_grade"].astype(float), 0.0, 10.0), 1)
 
-    # absences -> absence_percentage (approx 2.5% per absence, capped at 100%)
-    mapped_df["absence_percentage"] = np.round(np.clip(uci_df["absence_count"].astype(float) * 2.5, 0.0, 100.0), 1)
+    mapped_df["absence_percentage"] = np.round(
+        np.clip(uci_df["absence_count"].astype(float) * 2.5, 0.0, 100.0), 1
+    )
+    mapped_df["lms_learning_percentage"] = np.round(
+        np.clip(uci_df["weekly_study_time_level"].astype(float) * 22.0 + 10.0, 0.0, 100.0), 1
+    )
 
-    # studytime (1-4) -> lms_learning_percentage (25% to 95%)
-    mapped_df["lms_learning_percentage"] = np.round(np.clip(uci_df["weekly_study_time_level"].astype(float) * 22.0 + 10.0, 0.0, 100.0), 1)
-
-    # Motivation & behavior
     higher_intent = uci_df["higher_education_intent"].astype(str).str.lower().isin(["yes", "1", "true"])
     mapped_df["motivation_score"] = np.where(higher_intent, 4.0, 2.0)
     mapped_df["stress_score"] = 3.0
     mapped_df["interaction_score"] = 3.5
     mapped_df["works_part_time"] = False
 
-    # Target: G3 / 2.0 -> target_final_exam_score (0-10)
     target_col = "target_final_exam_score"
-    mapped_df[target_col] = np.round(uci_df["target_course_grade"].astype(float) / 2.0, 1)
+    mapped_df[target_col] = np.round(np.clip(uci_df["target_course_grade"].astype(float), 0.0, 10.0), 1)
 
     numeric_features = [
         "tx1_score",
@@ -273,15 +273,22 @@ def train_and_register_uci_transfer_model(
         target_column=target_col,
     )
 
-    train_data, test_data = split_train_test(mapped_df, test_size=0.2, random_state=random_state)
-    model, metrics = train_xgboost_and_evaluate(train_data, test_data, contract)
-
-    builder = FeatureBuilder(contract)
-    X_test = builder.extract_features(test_data, is_training=False)
-    y_test_pred = model.predict(X_test)
-    y_test_true = test_data[target_col].values
-    sample_ids = test_data["student_id"].astype(str).tolist()
-    eval_result = compute_all_accuracy_metrics(y_test_true, y_test_pred, sample_ids=sample_ids)
+    train_data, test_data = split_train_test(
+        mapped_df,
+        test_size=0.2,
+        random_state=random_state,
+        target_column=target_col,
+        stratify_bins=5,
+    )
+    # Honest holdout eval_result computed BEFORE refit!
+    model, metrics, eval_result, _ = train_enhanced_and_evaluate(
+        train_data,
+        test_data,
+        contract,
+        n_splits=5,
+        use_feature_engineering=True,
+        include_ensemble=True,
+    )
 
     config = load_config()
     registry = ModelRegistry(str(config.model_registry_path), str(config.model_artifacts_dir))

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,7 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QStyle,
     QStackedWidget,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -77,9 +79,15 @@ class _TrainingWorker(QThread):
     succeeded = pyqtSignal(object)
     failed = pyqtSignal(str)
 
-    def __init__(self, dataframe: pd.DataFrame, parent: QWidget | None = None):
+    def __init__(
+        self,
+        dataframe: pd.DataFrame,
+        parent: QWidget | None = None,
+        training_mode: str = "enhanced",
+    ):
         super().__init__(parent)
         self.dataframe = dataframe.copy(deep=True)
+        self.training_mode = training_mode
 
     def run(self) -> None:
         try:
@@ -87,7 +95,10 @@ class _TrainingWorker(QThread):
             from haui_student_prediction.features.feature_contract import FeatureContract
             from haui_student_prediction.ml.model_registry import ModelRegistry
             from haui_student_prediction.ml.data_splitting import split_train_test
-            from haui_student_prediction.ml.xgboost_regressor import train_xgboost_and_evaluate
+            from haui_student_prediction.ml.xgboost_regressor import (
+                train_enhanced_and_evaluate,
+                train_xgboost_with_holdout,
+            )
 
             target_column = "target_final_exam_score"
             if target_column not in self.dataframe.columns:
@@ -103,7 +114,7 @@ class _TrainingWorker(QThread):
                 raise ValueError(
                     f"Chỉ có {len(data)} bản ghi huấn luyện hợp lệ. Cần tối thiểu 13 bản ghi "
                     "để tạo tập Test độc lập và có ít nhất 10 bản ghi trong tập Training "
-                    "cho 5-fold Cross-validation."
+                    "cho Cross-validation."
                 )
 
             numeric_candidates = [
@@ -148,23 +159,33 @@ class _TrainingWorker(QThread):
                 target_column=target_column,
             )
 
-            train_data, test_data = split_train_test(
-                data,
-                test_size=0.2,
-                random_state=42,
-            )
-
-            model, metrics = train_xgboost_and_evaluate(train_data, test_data, contract)
-
-            from haui_student_prediction.features.feature_builder import FeatureBuilder
-            from haui_student_prediction.ml.accuracy_evaluator import compute_all_accuracy_metrics
-
-            builder = FeatureBuilder(contract)
-            X_test = builder.extract_features(test_data, is_training=False)
-            y_test_pred = model.predict(X_test)
-            y_test_true = test_data[target_column].values
-            sample_ids = test_data["student_id"].astype(str).tolist() if "student_id" in test_data.columns else None
-            eval_result = compute_all_accuracy_metrics(y_test_true, y_test_pred, sample_ids=sample_ids)
+            if self.training_mode == "enhanced":
+                train_data, test_data = split_train_test(
+                    data,
+                    test_size=0.2,
+                    random_state=42,
+                    target_column=target_column,
+                    stratify_bins=5,
+                )
+                model, metrics, eval_result, holdout_df = train_enhanced_and_evaluate(
+                    train_data,
+                    test_data,
+                    contract,
+                    n_splits=10,
+                    use_feature_engineering=True,
+                    include_ensemble=True,
+                )
+            else:
+                train_data, test_data = split_train_test(
+                    data,
+                    test_size=0.2,
+                    random_state=42,
+                )
+                model, metrics, eval_result, holdout_df = train_xgboost_with_holdout(
+                    train_data,
+                    test_data,
+                    contract,
+                )
 
             hashed_values = pd.util.hash_pandas_object(
                 data,
@@ -191,6 +212,8 @@ class _TrainingWorker(QThread):
                     "version": ACTIVE_MODEL_VERSION,
                     "metrics": metrics,
                     "eval_result": eval_result,
+                    "holdout_df": holdout_df,
+                    "training_mode": self.training_mode,
                     "train_rows": len(train_data),
                     "test_rows": len(test_data),
                     "feature_count": len(contract.get_all_features()),
@@ -201,6 +224,129 @@ class _TrainingWorker(QThread):
             )
         except Exception as exc:
             logging.exception("Model training failed")
+            self.failed.emit(str(exc))
+
+
+class _HaUIBenchmarkWorker(QThread):
+    succeeded = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, file_path: str | None = None, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.file_path = file_path
+
+    def run(self) -> None:
+        try:
+            from haui_student_prediction.data.training_dataset import (
+                TARGET_COLUMN,
+                load_historical_training_dataset,
+            )
+            from haui_student_prediction.features.feature_contract import FeatureContract
+            from haui_student_prediction.ml.model_comparison import (
+                run_ablation_study,
+                run_lasso_sensitivity_analysis,
+                run_model_benchmark,
+            )
+
+            project_root = Path(__file__).resolve().parents[3]
+            data_path = (
+                Path(self.file_path)
+                if self.file_path
+                else project_root / "data" / "du_lieu_lich_su_huan_luyen_chuan_hoa.csv"
+            )
+            if not data_path.is_file():
+                raise FileNotFoundError(
+                    f"Không tìm thấy tệp dữ liệu lịch sử để so sánh mô hình: {data_path}"
+                )
+
+            dataframe = load_historical_training_dataset(str(data_path))
+            target = pd.to_numeric(dataframe[TARGET_COLUMN], errors="coerce")
+            valid = target.notna() & np.isfinite(target.astype(float))
+            dataframe = dataframe.loc[valid].copy()
+            dataframe[TARGET_COLUMN] = target.loc[valid].astype(float)
+
+            numeric_candidates = [
+                "tx1_score",
+                "tx2_score",
+                "midterm_score",
+                "absence_percentage",
+                "lms_learning_percentage",
+                "interaction_score",
+                "stress_score",
+                "motivation_score",
+            ]
+            categorical_candidates = ["works_part_time", "major", "course_id"]
+            contract = FeatureContract(
+                numerical_features=[
+                    c for c in numeric_candidates
+                    if c in dataframe.columns and dataframe[c].notna().any()
+                ],
+                categorical_features=[
+                    c for c in categorical_candidates
+                    if c in dataframe.columns and dataframe[c].notna().any()
+                ],
+                target_column=TARGET_COLUMN,
+            )
+
+            bench = run_model_benchmark(
+                dataframe,
+                contract,
+                test_size=0.2,
+                random_state=42,
+                cv_folds=5,
+                use_feature_engineering=True,
+                include_ensemble=True,
+            )
+            ablation_df = run_ablation_study(
+                dataframe,
+                contract,
+                test_size=0.2,
+                random_state=42,
+            )
+            lasso_sens_df, lasso_paths = run_lasso_sensitivity_analysis(
+                dataframe,
+                contract,
+                test_size=0.2,
+                random_state=42,
+            )
+
+            output_dir = project_root / "outputs" / "model_comparison"
+            output_dir.mkdir(parents=True, exist_ok=True)
+            bench.model_metrics.to_csv(output_dir / "model_metrics.csv", index=False, encoding="utf-8-sig")
+            bench.cross_validation_results.to_csv(
+                output_dir / "cross_validation_results.csv", index=False, encoding="utf-8-sig"
+            )
+            bench.test_predictions.to_csv(
+                output_dir / "test_predictions.csv", index=False, encoding="utf-8-sig"
+            )
+            bench.residual_analysis.to_csv(
+                output_dir / "residual_analysis.csv", index=False, encoding="utf-8-sig"
+            )
+            bench.feature_importance.to_csv(
+                output_dir / "feature_importance.csv", index=False, encoding="utf-8-sig"
+            )
+            ablation_df.to_csv(output_dir / "ablation_results.csv", index=False, encoding="utf-8-sig")
+            lasso_sens_df.to_csv(output_dir / "lasso_sensitivity.csv", index=False, encoding="utf-8-sig")
+            (output_dir / "lasso_coef_paths.json").write_text(
+                json.dumps(lasso_paths, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+
+            self.succeeded.emit(
+                {
+                    "model_metrics": bench.model_metrics,
+                    "test_predictions": bench.test_predictions,
+                    "ablation": ablation_df,
+                    "lasso_sens": lasso_sens_df,
+                    "lasso_paths": lasso_paths,
+                    "best_model_name": bench.best_model_name,
+                    "acceptance_status": bench.acceptance_status,
+                    "output_dir": str(output_dir),
+                    "dataset_rows": len(dataframe),
+                }
+            )
+        except Exception as exc:
+            logging.exception("HaUI multi-model benchmark failed")
             self.failed.emit(str(exc))
 
 
@@ -336,6 +482,13 @@ class MainWindow(QMainWindow):
         self.training_file_path: str | None = None
         self._training_worker: _TrainingWorker | None = None
         self._latest_eval_result: AccuracyEvaluationResult | None = None
+        self._latest_holdout_df: pd.DataFrame | None = None
+        self._latest_feature_effects: dict[str, dict[str, float]] = {}
+        self._current_eval_figure = None
+        self._haui_benchmark_worker: _HaUIBenchmarkWorker | None = None
+        self._haui_bench_data: dict[str, Any] | None = None
+        self._current_bench_figure = None
+        self._current_uci_figure = None
         self._uci_training_worker: _UciBenchmarkWorker | None = None
         self._uci_transfer_worker: _UciTransferWorker | None = None
         self._page_titles = [
@@ -356,7 +509,7 @@ class MainWindow(QMainWindow):
             "Ước lượng điểm thi cuối kỳ và điểm học phần dự kiến.",
             "Đánh giá nguy cơ dựa trên dữ liệu học tập hiện có.",
             "Quản lý mô hình dự đoán dành riêng cho dữ liệu HaUI.",
-            "Thực nghiệm XGBoost, Random Forest và CatBoost với bộ dữ liệu UCI.",
+            "So sánh 7 thuật toán trên dữ liệu HaUI (Ablation, Lasso) và thực nghiệm bộ dữ liệu UCI.",
             "Xuất dữ liệu và kết quả phân tích đang có.",
             "Xem cấu hình môi trường và đường dẫn hiện hành.",
         ]
@@ -808,12 +961,30 @@ class MainWindow(QMainWindow):
         self.training_progress.setRange(0, 0)
         self.training_progress.setVisible(False)
         train_layout.addWidget(self.training_progress)
+
+        mode_row = QHBoxLayout()
+        mode_lbl = QLabel("Chế độ huấn luyện:")
+        mode_lbl.setStyleSheet("font-weight:600;color:#344054;")
+        self.cb_train_mode = QComboBox()
+        self.cb_train_mode.addItem(
+            "Tăng cường (10-fold Stratified CV · Feature Engineering · Ensemble XGBoost + CatBoost)",
+            "enhanced",
+        )
+        self.cb_train_mode.addItem(
+            "Tiêu chuẩn nhanh (5-fold CV · XGBoost)",
+            "standard",
+        )
+        self.cb_train_mode.setMinimumWidth(460)
+        mode_row.addWidget(mode_lbl)
+        mode_row.addWidget(self.cb_train_mode, 1)
+        train_layout.addLayout(mode_row)
+
         train_actions = QHBoxLayout()
-        self.btn_train_model = self._primary_button("Chọn dữ liệu lịch sử & huấn luyện XGBoost", self._handle_train_model, "warning")
+        self.btn_train_model = self._primary_button("Chọn dữ liệu lịch sử && huấn luyện mô hình", self._handle_train_model, "warning")
         self.btn_train_model.setMinimumHeight(40)
         train_actions.addWidget(self.btn_train_model)
 
-        self.btn_train_default_fast = self._primary_button("▶ Huấn luyện nhanh bằng tệp chuẩn HaUI (2 Trụ Cột)", self._handle_train_default_fast, "primary")
+        self.btn_train_default_fast = self._primary_button("▶ Huấn luyện bằng tệp chuẩn HaUI (2 Trụ Cột)", self._handle_train_default_fast, "primary")
         self.btn_train_default_fast.setMinimumHeight(40)
         train_actions.addWidget(self.btn_train_default_fast)
 
@@ -899,10 +1070,26 @@ class MainWindow(QMainWindow):
         self.table_band_accuracy.setAlternatingRowColors(True)
         eval_layout.addWidget(self.table_band_accuracy)
 
-        # Chart frame
-        chart_title = QLabel("Trực quan hóa độ chính xác mô hình (Thực tế vs Dự đoán & Phân phối phần dư):")
+        # Chart frame with 4 unified Vietnamese evaluation views (100% synced with report)
+        chart_header = QHBoxLayout()
+        chart_title = QLabel("Trực quan hóa đánh giá mô hình:")
         chart_title.setStyleSheet("font-weight:700;margin-top:12px;")
-        eval_layout.addWidget(chart_title)
+        chart_header.addWidget(chart_title)
+        self.cb_eval_chart_type = QComboBox()
+        self.cb_eval_chart_type.addItem("Thực tế vs Dự đoán & Phân phối phần dư", "actual_residual")
+        self.cb_eval_chart_type.addItem("Sai số MAE theo 4 khoảng điểm học lực", "grade_band")
+        self.cb_eval_chart_type.addItem("Mức độ đóng góp đặc trưng (TreeSHAP)", "treeshap")
+        self.cb_eval_chart_type.addItem("Sai số MAE theo nhóm sinh viên (Ngành / Học phần / Làm thêm)", "subgroup")
+        self.cb_eval_chart_type.setMinimumWidth(360)
+        self.cb_eval_chart_type.currentIndexChanged.connect(self._render_selected_eval_chart)
+        chart_header.addWidget(self.cb_eval_chart_type, 1)
+        self.btn_save_eval_chart = self._primary_button(
+            "Lưu biểu đồ (PNG)",
+            self._save_eval_chart,
+            "secondary",
+        )
+        chart_header.addWidget(self.btn_save_eval_chart)
+        eval_layout.addLayout(chart_header)
 
         self.eval_chart_frame = QFrame()
         self.eval_chart_layout = QVBoxLayout(self.eval_chart_frame)
@@ -910,7 +1097,7 @@ class MainWindow(QMainWindow):
         self.eval_chart_placeholder = QLabel("Bấm 'Đánh giá trên tệp lịch sử chuẩn' hoặc nạp tệp kiểm thử để tạo đồ thị.")
         self.eval_chart_placeholder.setObjectName("Muted")
         self.eval_chart_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.eval_chart_placeholder.setMinimumHeight(280)
+        self.eval_chart_placeholder.setMinimumHeight(340)
         self.eval_chart_layout.addWidget(self.eval_chart_placeholder)
         eval_layout.addWidget(self.eval_chart_frame)
 
@@ -925,6 +1112,122 @@ class MainWindow(QMainWindow):
         layout.addWidget(legacy_frame)
 
     def _build_uci_benchmark_page(self, body: QWidget, layout: QVBoxLayout) -> None:
+        self.benchmark_tabs = QTabWidget()
+        self.benchmark_tabs.setDocumentMode(True)
+
+        # ---- Tab 1: So sánh đa thuật toán trên dữ liệu HaUI (7 mô hình + Ablation + Lasso) ----
+        haui_tab = QWidget()
+        haui_layout = QVBoxLayout(haui_tab)
+        haui_layout.setContentsMargins(0, 12, 0, 0)
+        haui_layout.setSpacing(14)
+
+        haui_intro, haui_intro_layout = self._surface("So sánh đa thuật toán trên dữ liệu HaUI (7 mô hình)")
+        haui_desc = QLabel(
+            "So sánh đồng thời 7 thuật toán (Baseline Mean, Ridge, Lasso, Random Forest, XGBoost, CatBoost và "
+            "Ensemble XGBoost + CatBoost) với chia phân tầng 80/20, kiểm định chéo 5 phần, phân tích loại bỏ "
+            "nhóm đặc trưng (Ablation) và độ nhạy hồi quy Lasso theo α."
+        )
+        haui_desc.setWordWrap(True)
+        haui_desc.setObjectName("Muted")
+        haui_intro_layout.addWidget(haui_desc)
+
+        haui_actions = QHBoxLayout()
+        self.btn_haui_benchmark = self._primary_button(
+            "▶ Chạy so sánh 7 mô hình && Phân tích nâng cao",
+            self._handle_haui_benchmark,
+            "primary",
+        )
+        self.btn_haui_benchmark.setMinimumHeight(40)
+        haui_actions.addWidget(self.btn_haui_benchmark)
+        haui_actions.addStretch(1)
+        haui_intro_layout.addLayout(haui_actions)
+
+        self.haui_bench_progress = QProgressBar()
+        self.haui_bench_progress.setRange(0, 0)
+        self.haui_bench_progress.setVisible(False)
+        haui_intro_layout.addWidget(self.haui_bench_progress)
+
+        self.lbl_haui_bench_status = QLabel(
+            "Chưa chạy so sánh trong phiên này. Bấm nút trên để chạy thực nghiệm hoặc xem kết quả đã lưu."
+        )
+        self.lbl_haui_bench_status.setWordWrap(True)
+        self.lbl_haui_bench_status.setObjectName("Muted")
+        haui_intro_layout.addWidget(self.lbl_haui_bench_status)
+        haui_layout.addWidget(haui_intro)
+
+        haui_res, haui_res_layout = self._surface("Bảng tổng hợp 7 thuật toán & Biểu đồ phân tích")
+        haui_cards = QGridLayout()
+        haui_cards.setSpacing(12)
+        self.card_haui_best_model = _MetricCard("MÔ HÌNH TỐT NHẤT (CV MAE)", "—", "Chọn theo MAE kiểm định chéo", "green")
+        self.card_haui_cv_mae = _MetricCard("MAE KIỂM ĐỊNH CHÉO", "—", "Trung bình ± độ lệch chuẩn", "blue")
+        self.card_haui_test_mae = _MetricCard("MAE & R² TẬP TEST", "—", "Đánh giá độc lập 20% holdout", "violet")
+        haui_cards.addWidget(self.card_haui_best_model, 0, 0)
+        haui_cards.addWidget(self.card_haui_cv_mae, 0, 1)
+        haui_cards.addWidget(self.card_haui_test_mae, 0, 2)
+        for col in range(3):
+            haui_cards.setColumnStretch(col, 1)
+        haui_res_layout.addLayout(haui_cards)
+
+        self.table_haui_benchmark = self._create_table()
+        self.table_haui_benchmark.setColumnCount(8)
+        self.table_haui_benchmark.setHorizontalHeaderLabels(
+            [
+                "Thuật toán",
+                "CV MAE (TB ± ĐLC)",
+                "CV RMSE",
+                "CV R²",
+                "Test MAE",
+                "Test RMSE",
+                "Test R²",
+                "Thời gian (giây)",
+            ]
+        )
+        self.table_haui_benchmark.setMinimumHeight(255)
+        bench_hdr = self.table_haui_benchmark.horizontalHeader()
+        if bench_hdr is not None:
+            bench_hdr.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        haui_res_layout.addWidget(self.table_haui_benchmark)
+
+        bench_chart_row = QHBoxLayout()
+        bench_chart_lbl = QLabel("Biểu đồ phân tích so sánh:")
+        bench_chart_lbl.setStyleSheet("font-weight:700;margin-top:8px;")
+        bench_chart_row.addWidget(bench_chart_lbl)
+        self.cb_bench_chart_type = QComboBox()
+        self.cb_bench_chart_type.addItem("So sánh MAE & R² các mô hình", "comparison_bars")
+        self.cb_bench_chart_type.addItem("Thực tế vs Dự đoán & Phần dư chồng lớp", "multi_residuals")
+        self.cb_bench_chart_type.addItem("Phân tích loại bỏ nhóm đặc trưng (Ablation)", "ablation")
+        self.cb_bench_chart_type.addItem("Phân tích độ nhạy hồi quy Lasso theo α", "lasso")
+        self.cb_bench_chart_type.setMinimumWidth(340)
+        self.cb_bench_chart_type.currentIndexChanged.connect(self._render_selected_bench_chart)
+        bench_chart_row.addWidget(self.cb_bench_chart_type, 1)
+        self.btn_save_bench_chart = self._primary_button(
+            "Lưu biểu đồ (PNG)",
+            self._save_bench_chart,
+            "secondary",
+        )
+        bench_chart_row.addWidget(self.btn_save_bench_chart)
+        haui_res_layout.addLayout(bench_chart_row)
+
+        self.bench_chart_frame = QFrame()
+        self.bench_chart_layout = QVBoxLayout(self.bench_chart_frame)
+        self.bench_chart_layout.setContentsMargins(0, 0, 0, 0)
+        self.bench_chart_placeholder = QLabel(
+            "Bấm 'Chạy so sánh 7 mô hình & Phân tích nâng cao' để hiển thị biểu đồ."
+        )
+        self.bench_chart_placeholder.setObjectName("Muted")
+        self.bench_chart_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.bench_chart_placeholder.setMinimumHeight(340)
+        self.bench_chart_layout.addWidget(self.bench_chart_placeholder)
+        haui_res_layout.addWidget(self.bench_chart_frame)
+        haui_layout.addWidget(haui_res)
+        haui_layout.addStretch(1)
+
+        # ---- Tab 2: Thực nghiệm trên bộ dữ liệu chuẩn quốc tế UCI ----
+        uci_tab = QWidget()
+        uci_layout = QVBoxLayout(uci_tab)
+        uci_layout.setContentsMargins(0, 12, 0, 0)
+        uci_layout.setSpacing(14)
+
         intro_frame, intro_layout = self._surface("🧪 Thực nghiệm trên bộ dữ liệu UCI")
         intro = QLabel(
             "Huấn luyện và so sánh ba thuật toán trên dữ liệu Student Performance của UCI. "
@@ -975,7 +1278,7 @@ class MainWindow(QMainWindow):
         self.lbl_uci_status.setWordWrap(True)
         self.lbl_uci_status.setObjectName("Muted")
         intro_layout.addWidget(self.lbl_uci_status)
-        layout.addWidget(intro_frame)
+        uci_layout.addWidget(intro_frame)
 
         split_frame, split_layout = self._surface("Cấu hình chia dữ liệu")
         split_cards = QGridLayout()
@@ -995,7 +1298,7 @@ class MainWindow(QMainWindow):
         split_note.setWordWrap(True)
         split_note.setObjectName("Muted")
         split_layout.addWidget(split_note)
-        layout.addWidget(split_frame)
+        uci_layout.addWidget(split_frame)
 
         fields_frame, fields_layout = self._surface("Các thông tin được đưa vào huấn luyện")
         fields_note = QLabel(
@@ -1015,7 +1318,7 @@ class MainWindow(QMainWindow):
             "color:#1D4ED8;background:#EFF6FF;border-radius:8px;padding:10px;"
         )
         fields_layout.addWidget(target_note)
-        layout.addWidget(fields_frame)
+        uci_layout.addWidget(fields_frame)
 
         result_frame, result_layout = self._surface("Kết quả thực nghiệm")
         result_cards = QGridLayout()
@@ -1049,12 +1352,34 @@ class MainWindow(QMainWindow):
                 "Thời gian 5 lượt (giây)",
             ]
         )
-        self.table_uci_metrics.setMinimumHeight(250)
+        self.table_uci_metrics.setMinimumHeight(210)
         metrics_header = self.table_uci_metrics.horizontalHeader()
         if metrics_header is not None:
             metrics_header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         result_layout.addWidget(self.table_uci_metrics)
-        layout.addWidget(result_frame)
+
+        uci_chart_header = QHBoxLayout()
+        uci_chart_lbl = QLabel("Biểu đồ so sánh MAE kiểm định chéo ± ĐLC & Tập kiểm thử UCI:")
+        uci_chart_lbl.setStyleSheet("font-weight:700;margin-top:8px;")
+        uci_chart_header.addWidget(uci_chart_lbl, 1)
+        self.btn_save_uci_chart = self._primary_button(
+            "Lưu biểu đồ UCI (PNG)",
+            self._save_uci_chart,
+            "secondary",
+        )
+        uci_chart_header.addWidget(self.btn_save_uci_chart)
+        result_layout.addLayout(uci_chart_header)
+
+        self.uci_chart_frame = QFrame()
+        self.uci_chart_layout = QVBoxLayout(self.uci_chart_frame)
+        self.uci_chart_layout.setContentsMargins(0, 0, 0, 0)
+        uci_placeholder = QLabel("Chạy thực nghiệm UCI hoặc chọn môn đã lưu để hiển thị biểu đồ.")
+        uci_placeholder.setObjectName("Muted")
+        uci_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        uci_placeholder.setMinimumHeight(310)
+        self.uci_chart_layout.addWidget(uci_placeholder)
+        result_layout.addWidget(self.uci_chart_frame)
+        uci_layout.addWidget(result_frame)
 
         output_frame, output_layout = self._surface("Lưu trữ kết quả")
         output_note = QLabel(
@@ -1064,9 +1389,212 @@ class MainWindow(QMainWindow):
         output_note.setWordWrap(True)
         output_note.setObjectName("Muted")
         output_layout.addWidget(output_note)
-        layout.addWidget(output_frame)
-        layout.addStretch(1)
+        uci_layout.addWidget(output_frame)
+        uci_layout.addStretch(1)
+
+        self.benchmark_tabs.addTab(haui_tab, "So sánh đa thuật toán HaUI (7 mô hình)")
+        self.benchmark_tabs.addTab(uci_tab, "Thực nghiệm UCI Student Performance")
+        layout.addWidget(self.benchmark_tabs, 1)
         self._update_uci_split_preview()
+
+    def _handle_haui_benchmark(self) -> None:
+        if self._haui_benchmark_worker is not None and self._haui_benchmark_worker.isRunning():
+            return
+        self.btn_haui_benchmark.setEnabled(False)
+        self.haui_bench_progress.setVisible(True)
+        self.lbl_haui_bench_status.setText(
+            "Đang chạy so sánh 7 thuật toán (5-fold Stratified CV), phân tích Ablation và độ nhạy Lasso..."
+        )
+        self._haui_benchmark_worker = _HaUIBenchmarkWorker(parent=self)
+        self._haui_benchmark_worker.succeeded.connect(self._on_haui_benchmark_succeeded)
+        self._haui_benchmark_worker.failed.connect(self._on_haui_benchmark_failed)
+        self._haui_benchmark_worker.finished.connect(self._on_haui_benchmark_finished)
+        self._haui_benchmark_worker.start()
+
+    def _on_haui_benchmark_succeeded(self, result: dict[str, Any]) -> None:
+        self._haui_bench_data = result
+        self._render_haui_benchmark_data(result)
+        self.lbl_haui_bench_status.setText(
+            f"Hoàn tất so sánh 7 mô hình trên {result.get('dataset_rows', 0):,} bản ghi. "
+            f"{result.get('acceptance_status', '')}"
+        )
+
+    def _on_haui_benchmark_failed(self, error: str) -> None:
+        self.lbl_haui_bench_status.setText(f"So sánh 7 mô hình chưa hoàn tất: {self._user_error(error)}")
+        QMessageBox.warning(self, "Lỗi so sánh mô hình HaUI", self._user_error(error))
+
+    def _on_haui_benchmark_finished(self) -> None:
+        self.haui_bench_progress.setVisible(False)
+        self.btn_haui_benchmark.setEnabled(True)
+        self._haui_benchmark_worker = None
+
+    def _refresh_haui_benchmark_results(self) -> None:
+        if not hasattr(self, "table_haui_benchmark"):
+            return
+        if self._haui_benchmark_worker is not None and self._haui_benchmark_worker.isRunning():
+            return
+        if self._haui_bench_data is not None:
+            return
+        project_root = Path(__file__).resolve().parents[3]
+        out_dir = project_root / "outputs" / "model_comparison"
+        metrics_path = out_dir / "model_metrics.csv"
+        if not metrics_path.is_file():
+            return
+        try:
+            model_metrics = pd.read_csv(metrics_path)
+            preds_path = out_dir / "test_predictions.csv"
+            ablation_path = out_dir / "ablation_results.csv"
+            lasso_path = out_dir / "lasso_sensitivity.csv"
+            paths_json = out_dir / "lasso_coef_paths.json"
+            data = {
+                "model_metrics": model_metrics,
+                "test_predictions": pd.read_csv(preds_path) if preds_path.is_file() else pd.DataFrame(),
+                "ablation": pd.read_csv(ablation_path) if ablation_path.is_file() else pd.DataFrame(),
+                "lasso_sens": pd.read_csv(lasso_path) if lasso_path.is_file() else pd.DataFrame(),
+                "lasso_paths": json.loads(paths_json.read_text(encoding="utf-8")) if paths_json.is_file() else {},
+                "output_dir": str(out_dir),
+            }
+            self._haui_bench_data = data
+            self._render_haui_benchmark_data(data)
+            self.lbl_haui_bench_status.setText(f"Đang hiển thị kết quả so sánh đã lưu tại: {metrics_path}")
+        except Exception:
+            logging.debug("Could not load saved HaUI benchmark results", exc_info=True)
+
+    def _render_haui_benchmark_data(self, data: dict[str, Any]) -> None:
+        metrics_df = data.get("model_metrics")
+        if metrics_df is None or metrics_df.empty:
+            return
+        ordered = metrics_df.sort_values(by=["cv_mae_mean", "test_mae"], ascending=True).reset_index(drop=True)
+        non_base = ordered[ordered["model_name"] != "Baseline (Mean)"]
+        best = non_base.iloc[0] if not non_base.empty else ordered.iloc[0]
+        self.card_haui_best_model.set_value(
+            str(best["model_name"]),
+            "Đạt MAE kiểm định chéo thấp nhất",
+            "green",
+        )
+        self.card_haui_cv_mae.set_value(
+            f"{float(best['cv_mae_mean']):.4f}",
+            f"ĐLC: ±{float(best['cv_mae_std']):.4f}",
+            "blue",
+        )
+        self.card_haui_test_mae.set_value(
+            f"{float(best['test_mae']):.4f}",
+            f"RMSE: {float(best['test_rmse']):.4f} · R²: {float(best['test_r2']):.4f}",
+            "violet",
+        )
+        headers = [
+            "Thuật toán",
+            "CV MAE (TB ± ĐLC)",
+            "CV RMSE",
+            "CV R²",
+            "Test MAE",
+            "Test RMSE",
+            "Test R²",
+            "Thời gian (giây)",
+        ]
+        self.table_haui_benchmark.setSortingEnabled(False)
+        self.table_haui_benchmark.setColumnCount(len(headers))
+        self.table_haui_benchmark.setHorizontalHeaderLabels(headers)
+        self.table_haui_benchmark.setRowCount(len(ordered))
+        for r_idx, (_, row) in enumerate(ordered.iterrows()):
+            vals = [
+                str(row["model_name"]),
+                f"{float(row['cv_mae_mean']):.4f} ± {float(row['cv_mae_std']):.4f}",
+                f"{float(row['cv_rmse_mean']):.4f}",
+                f"{float(row['cv_r2']):.4f}",
+                f"{float(row['test_mae']):.4f}",
+                f"{float(row['test_rmse']):.4f}",
+                f"{float(row['test_r2']):.4f}",
+                f"{float(row['fit_seconds']):.2f}",
+            ]
+            for c_idx, val in enumerate(vals):
+                item = QTableWidgetItem(val)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.table_haui_benchmark.setItem(r_idx, c_idx, item)
+        self.table_haui_benchmark.setSortingEnabled(True)
+        self._render_selected_bench_chart()
+
+    def _render_selected_bench_chart(self) -> None:
+        if not hasattr(self, "bench_chart_layout") or self._haui_bench_data is None:
+            return
+        import matplotlib.pyplot as plt
+        from haui_student_prediction.eda.evaluation_charts import (
+            plot_ablation_mae,
+            plot_lasso_sensitivity,
+            plot_model_comparison_bars,
+            plot_multi_model_residuals,
+        )
+
+        if self._current_bench_figure is not None:
+            plt.close(self._current_bench_figure)
+            self._current_bench_figure = None
+
+        self._clear_layout(self.bench_chart_layout)
+        kind = self.cb_bench_chart_type.currentData() or "comparison_bars"
+        fig = None
+        if kind == "comparison_bars":
+            df_m = self._haui_bench_data.get("model_metrics")
+            if df_m is not None and not df_m.empty:
+                fig = plot_model_comparison_bars(df_m)
+        elif kind == "multi_residuals":
+            df_p = self._haui_bench_data.get("test_predictions")
+            if df_p is not None and not df_p.empty:
+                fig = plot_multi_model_residuals(df_p)
+        elif kind == "ablation":
+            df_a = self._haui_bench_data.get("ablation")
+            if df_a is not None and not df_a.empty:
+                fig = plot_ablation_mae(df_a)
+        elif kind == "lasso":
+            df_l = self._haui_bench_data.get("lasso_sens")
+            paths = self._haui_bench_data.get("lasso_paths") or {}
+            if df_l is not None and not df_l.empty and paths:
+                fig = plot_lasso_sensitivity(df_l, paths)
+
+        if fig is None:
+            placeholder = QLabel(
+                "Chưa có dữ liệu cho biểu đồ này. Bấm 'Chạy so sánh 7 mô hình & Phân tích nâng cao' để tạo mới."
+            )
+            placeholder.setObjectName("Muted")
+            placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            placeholder.setMinimumHeight(320)
+            self.bench_chart_layout.addWidget(placeholder)
+            return
+
+        self._current_bench_figure = fig
+        canvas = FigureCanvas(fig)
+        canvas.setMinimumHeight(370)
+        toolbar = NavigationToolbar(canvas, self)
+        self.bench_chart_layout.addWidget(toolbar)
+        self.bench_chart_layout.addWidget(canvas)
+
+    def _save_bench_chart(self) -> None:
+        self._save_figure_dialog(self._current_bench_figure, "so_sanh_mo_hinh_haui.png")
+
+    def _save_uci_chart(self) -> None:
+        self._save_figure_dialog(self._current_uci_figure, "so_sanh_mo_hinh_uci.png")
+
+    def _save_figure_dialog(self, figure, default_name: str) -> None:
+        if figure is None:
+            QMessageBox.information(self, "Chưa có biểu đồ", "Hãy tạo biểu đồ trước khi lưu.")
+            return
+        file_path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "Lưu biểu đồ",
+            default_name,
+            "PNG (*.png);;SVG (*.svg);;PDF (*.pdf)",
+        )
+        if not file_path:
+            return
+        suffix = Path(file_path).suffix.lower()
+        if not suffix:
+            ext = "svg" if "SVG" in selected_filter else "pdf" if "PDF" in selected_filter else "png"
+            file_path = f"{file_path}.{ext}"
+        try:
+            figure.savefig(file_path, dpi=180, bbox_inches="tight")
+            QMessageBox.information(self, "Đã lưu biểu đồ", f"Biểu đồ đã được lưu tại:\n{file_path}")
+        except Exception as exc:
+            logging.exception("Evaluation chart save failed")
+            QMessageBox.critical(self, "Lỗi lưu biểu đồ", self._user_error(exc))
 
     def _update_uci_split_preview(self) -> None:
         if not hasattr(self, "cb_uci_subject"):
@@ -1220,10 +1748,16 @@ class MainWindow(QMainWindow):
             self.btn_train_default_fast.setEnabled(False)
         self.btn_train_from_prediction.setEnabled(False)
         self.training_progress.setVisible(True)
-        self.lbl_training_status.setText(
-            f"Đang nạp {valid_rows:,} nhãn từ {data_path.name}; đang chia tập và huấn luyện mô hình 2 Trụ Cột..."
+        mode = self.cb_train_mode.currentData() if hasattr(self, "cb_train_mode") else "enhanced"
+        mode_desc = (
+            "10-fold Stratified CV + Feature Engineering + Ensemble XGBoost/CatBoost"
+            if mode == "enhanced"
+            else "5-fold CV XGBoost tiêu chuẩn"
         )
-        self._training_worker = _TrainingWorker(training_data, self)
+        self.lbl_training_status.setText(
+            f"Đang nạp {valid_rows:,} nhãn từ {data_path.name}; đang huấn luyện ({mode_desc})..."
+        )
+        self._training_worker = _TrainingWorker(training_data, self, training_mode=str(mode or "enhanced"))
         self._training_worker.succeeded.connect(self._on_training_succeeded)
         self._training_worker.failed.connect(self._on_training_failed)
         self._training_worker.finished.connect(self._on_training_finished)
@@ -1364,6 +1898,24 @@ class MainWindow(QMainWindow):
                 self.table_uci_metrics.setItem(row_index, column_index, item)
         self.table_uci_metrics.setSortingEnabled(True)
 
+        if hasattr(self, "uci_chart_layout"):
+            import matplotlib.pyplot as plt
+            from haui_student_prediction.eda.evaluation_charts import plot_uci_cv_comparison
+
+            if self._current_uci_figure is not None:
+                plt.close(self._current_uci_figure)
+                self._current_uci_figure = None
+            self._clear_layout(self.uci_chart_layout)
+            subject = self.cb_uci_subject.currentData() or "por"
+            subject_label = "Tiếng Bồ Đào Nha (POR)" if subject == "por" else "Toán học (MAT)"
+            fig = plot_uci_cv_comparison(ordered, subject_label)
+            self._current_uci_figure = fig
+            canvas = FigureCanvas(fig)
+            canvas.setMinimumHeight(330)
+            toolbar = NavigationToolbar(canvas, self)
+            self.uci_chart_layout.addWidget(toolbar)
+            self.uci_chart_layout.addWidget(canvas)
+
     def _build_reports_page(self, body: QWidget, layout: QVBoxLayout) -> None:
         frame, frame_layout = self._surface("Xuất dữ liệu và kết quả")
         intro = QLabel("Chọn loại dữ liệu đang có trong phiên làm việc rồi xuất ra CSV hoặc Excel.")
@@ -1452,6 +2004,7 @@ class MainWindow(QMainWindow):
         elif index == 5:
             self._update_model_status()
         elif index == 6:
+            self._refresh_haui_benchmark_results()
             self._refresh_uci_benchmark_results()
         elif index == 8:
             self._refresh_settings()
@@ -2010,14 +2563,17 @@ class MainWindow(QMainWindow):
             )
             return
 
+        mode = self.cb_train_mode.currentData() if hasattr(self, "cb_train_mode") else "enhanced"
         self.training_file_path = file_path
         self.btn_train_model.setEnabled(False)
+        if hasattr(self, "btn_train_default_fast"):
+            self.btn_train_default_fast.setEnabled(False)
         self.btn_train_from_prediction.setEnabled(False)
         self.training_progress.setVisible(True)
         self.lbl_training_status.setText(
-            f"Đã nạp {valid_rows:,} nhãn từ {Path(file_path).name}; đang chia tập và huấn luyện…"
+            f"Đã nạp {valid_rows:,} nhãn từ {Path(file_path).name}; đang chia tập và huấn luyện ({mode})…"
         )
-        self._training_worker = _TrainingWorker(training_data, self)
+        self._training_worker = _TrainingWorker(training_data, self, training_mode=str(mode or "enhanced"))
         self._training_worker.succeeded.connect(self._on_training_succeeded)
         self._training_worker.failed.connect(self._on_training_failed)
         self._training_worker.finished.connect(self._on_training_finished)
@@ -2079,7 +2635,7 @@ class MainWindow(QMainWindow):
         self.lbl_model_metrics.setText(
             (f"⚠ CẢNH BÁO DỮ LIỆU: {metrics.data_signal_warning}\n" if getattr(metrics, "data_signal_warning", "") else "")
             + f"Test MAE: {mae}    RMSE: {rmse}    R²: {r2}    R² CV: {self._format_metric(getattr(metrics, 'cv_r2_mean', float('nan')))}\n"
-            f"5-fold {metrics.cv_strategy} MAE: {cv_mae} ± {cv_mae_std}    Baseline MAE: {baseline_mae}\n"
+            f"Kiểm định chéo ({metrics.cv_strategy}) MAE: {cv_mae} ± {cv_mae_std}    Baseline MAE: {baseline_mae}\n"
             f"Khoảng điểm thực tế: {actual_range}    Khoảng dự đoán: {predicted_range}\n"
             f"Std dự đoán / Std thực tế: {spread_ratio}    Số điểm dự đoán khác nhau: {metrics.prediction_unique_count}\n"
             f"Đánh giá: {baseline_status}\n"
@@ -2091,7 +2647,11 @@ class MainWindow(QMainWindow):
         )
         eval_result = result.get("eval_result")
         if eval_result is not None:
-            self._display_evaluation_result(eval_result)
+            self._display_evaluation_result(
+                eval_result,
+                holdout_df=result.get("holdout_df"),
+                feature_effects=getattr(metrics, "feature_effects", None),
+            )
 
         self._update_all_status()
         self._refresh_model_page_info()
@@ -2108,16 +2668,16 @@ class MainWindow(QMainWindow):
             self,
             "Huấn luyện hoàn tất",
             f"Mô hình {result['version']} đã được lưu và xác minh trong kho mô hình.\n\n"
+            f"Cấu hình thắng CV: {metrics.selected_candidate}\n"
             f"Test MAE: {mae}\nRMSE: {rmse}\nR²: {r2}\n"
-            f"5-fold {metrics.cv_strategy} MAE: {cv_mae} ± {cv_mae_std}\n"
+            f"Kiểm định chéo ({metrics.cv_strategy}) MAE: {cv_mae} ± {cv_mae_std}\n"
             f"Baseline MAE: {baseline_mae}\n"
             f"Std dự đoán / Std thực tế: {spread_ratio}\n"
             f"{baseline_status}\n"
             f"Ảnh hưởng biến TreeSHAP (Test): {feature_effect_text}\n"
             f"Biến không học được từ dữ liệu lịch sử: {excluded_feature_text}\n"
             "Đóng góp dương làm tăng điểm so với mức cơ sở của mô hình; đóng góp âm làm giảm điểm. "
-            "Đây là giải thích mô hình, không phải quan hệ nhân quả hay trọng số cố định. "
-            "Các chỉ số Test cần được xác nhận bằng dữ liệu HaUI thực tế đủ đa dạng.",
+            "Đây là giải thích mô hình, không phải quan hệ nhân quả hay trọng số cố định.",
         )
 
     def _on_training_failed(self, message: str) -> None:
@@ -2568,12 +3128,40 @@ class MainWindow(QMainWindow):
             df_test = load_historical_training_dataset(file_path)
             builder = FeatureBuilder(contract)
             X = builder.extract_features(df_test, is_training=False)
-            y_true = df_test[TARGET_COLUMN].values
-            y_pred = pipeline.predict(X)
+            y_true = df_test[TARGET_COLUMN].to_numpy(dtype=float)
+            y_pred = np.asarray(pipeline.predict(X), dtype=float).reshape(-1)
 
             sample_ids = df_test["student_id"].astype(str).tolist() if "student_id" in df_test.columns else None
             res = compute_all_accuracy_metrics(y_true, y_pred, sample_ids=sample_ids)
-            self._display_evaluation_result(res)
+
+            eval_holdout_df = df_test.copy().reset_index(drop=True)
+            eval_holdout_df["actual_score"] = y_true
+            eval_holdout_df["predicted_score"] = y_pred
+            eval_holdout_df["residual"] = y_true - y_pred
+            eval_holdout_df["absolute_error"] = np.abs(y_true - y_pred)
+
+            feature_effects = (metadata.get("metrics") or {}).get("feature_effects") or {}
+            if not feature_effects:
+                try:
+                    from haui_student_prediction.ml.model_explainability import tree_feature_contributions
+
+                    sample_X = X.iloc[: min(len(X), 1000)]
+                    contribs = tree_feature_contributions(pipeline, sample_X, contract.get_all_features())
+                    feature_effects = {
+                        feat: {
+                            "mean_absolute_points": float(np.mean(np.abs(contribs[feat].to_numpy(dtype=float)))),
+                            "mean_signed_points": float(np.mean(contribs[feat].to_numpy(dtype=float))),
+                        }
+                        for feat in contract.get_all_features()
+                    }
+                except Exception:
+                    logging.debug("TreeSHAP computation skipped during evaluation", exc_info=True)
+
+            self._display_evaluation_result(
+                res,
+                holdout_df=eval_holdout_df,
+                feature_effects=feature_effects,
+            )
             if not quiet:
                 QMessageBox.information(
                 self,
@@ -2585,8 +3173,18 @@ class MainWindow(QMainWindow):
             logging.exception("Evaluation failed")
             QMessageBox.critical(self, "Lỗi đánh giá độ chính xác", self._user_error(exc))
 
-    def _display_evaluation_result(self, res: AccuracyEvaluationResult) -> None:
+    def _display_evaluation_result(
+        self,
+        res: AccuracyEvaluationResult,
+        *,
+        holdout_df: pd.DataFrame | None = None,
+        feature_effects: dict[str, dict[str, float]] | None = None,
+    ) -> None:
         self._latest_eval_result = res
+        if holdout_df is not None:
+            self._latest_holdout_df = holdout_df.copy()
+        if feature_effects is not None:
+            self._latest_feature_effects = dict(feature_effects)
 
         # Update metric cards
         self.card_eval_mae.set_value(f"{res.mae:.3f}", f"Baseline: {res.baseline_mae:.3f}", "green" if res.beats_baseline else "amber")
@@ -2606,40 +3204,56 @@ class MainWindow(QMainWindow):
         self._populate_table(self.table_all_accuracy, res.all_metrics_table, max_rows=50)
         self._populate_table(self.table_band_accuracy, res.grade_band_metrics, max_rows=20)
 
-        # Plot charts
-        self._clear_layout(self.eval_chart_layout)
+        # Render currently selected evaluation chart via shared Vietnamese chart builder
+        self._render_selected_eval_chart()
+
+    def _render_selected_eval_chart(self) -> None:
+        res = self._latest_eval_result
+        if res is None or not hasattr(self, "eval_chart_layout"):
+            return
         import matplotlib.pyplot as plt
-        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4.5))
+        from haui_student_prediction.eda.evaluation_charts import (
+            plot_actual_vs_predicted_and_residuals,
+            plot_grade_band_mae,
+            plot_subgroup_mae,
+            plot_treeshap_importance,
+        )
 
-        y_true = res.predictions_df["actual_score"]
-        y_pred = res.predictions_df["predicted_score"]
-        residuals = res.predictions_df["residual"]
+        if self._current_eval_figure is not None:
+            plt.close(self._current_eval_figure)
+            self._current_eval_figure = None
 
-        # Scatter
-        ax1.scatter(y_true, y_pred, alpha=0.35, s=25, color="#1D4ED8", edgecolors="none")
-        ax1.plot([0, 10], [0, 10], "r--", lw=1.5, label="y = x (Lý tưởng)")
-        ax1.set_xlim(0, 10.5)
-        ax1.set_ylim(0, 10.5)
-        ax1.set_xlabel("Điểm thực tế (Actual)")
-        ax1.set_ylabel("Điểm dự đoán (Predicted)")
-        ax1.set_title(f"Thực tế vs Dự đoán\nMAE: {res.mae:.3f} | R²: {res.r2:.3f}", fontsize=10)
-        ax1.legend(loc="upper left", fontsize=8)
-        ax1.grid(True, linestyle=":", alpha=0.6)
+        self._clear_layout(self.eval_chart_layout)
+        kind = self.cb_eval_chart_type.currentData() if hasattr(self, "cb_eval_chart_type") else "actual_residual"
 
-        # Residual distribution
-        ax2.hist(residuals, bins=25, color="#059669", alpha=0.75, edgecolor="white")
-        ax2.axvline(0, color="red", linestyle="--", lw=1.5, label="Sai số = 0")
-        ax2.set_xlabel("Phần dư (Actual - Predicted)")
-        ax2.set_ylabel("Số lượng mẫu")
-        ax2.set_title(f"Phân phối sai số phần dư\nMean: {np.mean(residuals):+.3f} | Std: {np.std(residuals):.3f}", fontsize=10)
-        ax2.legend(loc="upper left", fontsize=8)
-        ax2.grid(True, linestyle=":", alpha=0.6)
+        if kind == "grade_band":
+            fig = plot_grade_band_mae(res.grade_band_metrics)
+        elif kind == "treeshap":
+            fig = plot_treeshap_importance(self._latest_feature_effects)
+        elif kind == "subgroup":
+            src_df = (
+                self._latest_holdout_df
+                if self._latest_holdout_df is not None and not self._latest_holdout_df.empty
+                else res.predictions_df
+            )
+            fig = plot_subgroup_mae(src_df)
+        else:
+            fig = plot_actual_vs_predicted_and_residuals(
+                res.predictions_df["actual_score"],
+                res.predictions_df["predicted_score"],
+                mae=res.mae,
+                r2=res.r2,
+            )
 
-        fig.tight_layout()
+        self._current_eval_figure = fig
         canvas = FigureCanvas(fig)
+        canvas.setMinimumHeight(370)
         toolbar = NavigationToolbar(canvas, self)
         self.eval_chart_layout.addWidget(toolbar)
         self.eval_chart_layout.addWidget(canvas)
+
+    def _save_eval_chart(self) -> None:
+        self._save_figure_dialog(self._current_eval_figure, "danh_gia_mo_hinh_haui.png")
 
     def _handle_export_accuracy_report(self) -> None:
         if self._latest_eval_result is None:
@@ -2668,7 +3282,9 @@ class MainWindow(QMainWindow):
     def closeEvent(self, a0: QCloseEvent) -> None:
         active_workers = (
             self._training_worker,
+            self._haui_benchmark_worker,
             self._uci_training_worker,
+            self._uci_transfer_worker,
         )
         if any(worker is not None and worker.isRunning() for worker in active_workers):
             QMessageBox.warning(
